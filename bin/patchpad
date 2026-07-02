@@ -1,0 +1,100 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "typer>=0.12",
+#     "filelock>=3.13",
+# ]
+# ///
+"""patchpad — a deliberate, human-triggered dead-drop between two live Claude sessions.
+
+Not a relay baton: session-kit's `/relay` + `/pickup` hand a baton across *time*
+(one session ends, the next resumes it). patchpad is for two sessions open at the
+*same* time in separate terminals, trading curated notes while both stay live.
+Nothing here auto-delivers or auto-polls — each write is explicit, and a human
+still tells each session when to check. That's deliberate: the curation step is
+the point, not overhead to engineer away.
+"""
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+
+import typer
+from filelock import FileLock
+
+app = typer.Typer(add_completion=False, no_args_is_help=True)
+
+PAD_DIR = Path.cwd() / ".stoobz" / "patchpad"
+SLUG_ALPHABET = "abcdefghjkmnpqrstvwxyz23456789"  # base32-ish, no 0/1/i/l/o ambiguity
+
+
+def _slug() -> str:
+    return "".join(secrets.choice(SLUG_ALPHABET) for _ in range(6))
+
+
+def _pad_path(slug: str) -> Path:
+    return PAD_DIR / f"{slug}.md"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@app.command()
+def new(note: str = typer.Option("", "--note", help="one-line purpose, written into the pad header")):
+    """Create a new pad; prints the slug to hand to the other session."""
+    PAD_DIR.mkdir(parents=True, exist_ok=True)
+    slug, path = _slug(), None
+    path = _pad_path(slug)
+    while path.exists():
+        slug = _slug()
+        path = _pad_path(slug)
+    header = f"# patchpad: {slug}\n\ncreated: {_now()}\n"
+    if note:
+        header += f"purpose: {note}\n"
+    header += "\n---\n"
+    path.write_text(header)
+    typer.echo(f"slug: {slug}")
+    typer.echo(f"path: {path}")
+
+
+@app.command()
+def write(
+    slug: str = typer.Argument(..., help="the pad slug from `patchpad new`"),
+    message: str = typer.Argument(..., help="the note to append"),
+    from_: str = typer.Option("unlabeled", "--from", help="short tag for who's writing, e.g. 'tend-review'"),
+):
+    """Append a timestamped entry to a pad."""
+    path = _pad_path(slug)
+    if not path.exists():
+        typer.echo(f"error: no pad at {path} — run `patchpad new` first", err=True)
+        raise typer.Exit(1)
+    entry = f"\n## {_now()} — {from_}\n\n{message}\n"
+    with FileLock(str(path) + ".lock"):
+        with path.open("a") as f:
+            f.write(entry)
+    typer.echo(f"wrote to {slug}")
+
+
+@app.command()
+def read(
+    slug: str = typer.Argument(..., help="the pad slug from `patchpad new`"),
+    tail: int = typer.Option(0, "--tail", help="show only the last N entries (0 = full pad)"),
+):
+    """Print a pad's contents."""
+    path = _pad_path(slug)
+    if not path.exists():
+        typer.echo(f"error: no pad at {path}", err=True)
+        raise typer.Exit(1)
+    content = path.read_text()
+    if tail > 0:
+        header, *entries = content.split("\n## ")
+        shown = entries[-tail:]
+        content = header + "".join(f"\n## {e}" for e in shown)
+    typer.echo(content)
+
+
+if __name__ == "__main__":
+    app()
